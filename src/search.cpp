@@ -1,0 +1,476 @@
+#include "search.h"
+#include "evaluate.h"
+#include "movegen.h"
+#include <algorithm>
+#include <cstring>
+#include <iostream>
+#include <cmath>
+
+// LMR reduction table
+static int LMR_TABLE[64][64];
+
+static void init_lmr() {
+    for (int d = 1; d < 64; ++d)
+        for (int m = 1; m < 64; ++m)
+            LMR_TABLE[d][m] = int(0.75 + log(d) * log(m) / 2.25);
+}
+
+static bool lmr_initialized = []{ init_lmr(); return true; }();
+
+Search::Search() : stopped(false), pos_(nullptr), nodes_(0) {
+    (void)lmr_initialized;
+    clear();
+}
+
+void Search::clear() {
+    std::memset(killers_, 0, sizeof(killers_));
+    std::memset(countermoves_, 0, sizeof(countermoves_));
+    history_.clear();
+    std::memset(pv_table_, 0, sizeof(pv_table_));
+    std::memset(pv_length_, 0, sizeof(pv_length_));
+}
+
+void Search::set_position(Position& pos) {
+    pos_ = &pos;
+}
+
+void Search::check_time() {
+    if (nodes_ % 4096 == 0) {
+        if (!limits_.infinite && !limits_.depth && timer_.time_up())
+            stopped = true;
+    }
+}
+
+void Search::go(const SearchLimits& limits) {
+    limits_ = limits;
+    stopped = false;
+    nodes_ = 0;
+
+    std::memset(stack_, 0, sizeof(stack_));
+
+    timer_.init(limits, pos_->side_to_move(), 0);
+    timer_.start();
+
+    TT.new_search();
+
+    int max_depth = limits.depth > 0 ? limits.depth : MAX_PLY - 1;
+    Move best_move = MOVE_NONE;
+    int best_score = -VALUE_INFINITE;
+
+    // Iterative deepening
+    int alpha = -VALUE_INFINITE;
+    int beta = VALUE_INFINITE;
+
+    for (int depth = 1; depth <= max_depth; ++depth) {
+        // Aspiration windows (from depth 5)
+        int delta = 25;
+        if (depth >= 5) {
+            alpha = std::max(best_score - delta, -VALUE_INFINITE);
+            beta = std::min(best_score + delta, VALUE_INFINITE);
+        }
+
+        int score;
+        while (true) {
+            pv_length_[0] = 0;
+            score = alpha_beta(alpha, beta, depth, 0, true);
+
+            if (stopped) break;
+
+            // Handle aspiration window failures
+            if (score <= alpha) {
+                alpha = std::max(score - delta, -VALUE_INFINITE);
+                delta *= 2;
+            } else if (score >= beta) {
+                beta = std::min(score + delta, VALUE_INFINITE);
+                delta *= 2;
+            } else {
+                break;
+            }
+        }
+
+        if (stopped && depth > 1) break;
+
+        best_score = score;
+        if (pv_length_[0] > 0)
+            best_move = pv_table_[0][0];
+
+        // Output info
+        if (on_info) {
+            SearchInfo info;
+            info.depth = depth;
+            info.score = score;
+            info.nodes = nodes_;
+            info.time_ms = timer_.elapsed();
+            info.pv_length = pv_length_[0];
+            for (int i = 0; i < pv_length_[0]; ++i)
+                info.pv[i] = pv_table_[0][i];
+            on_info(info);
+        }
+
+        // Check if we should stop after this iteration
+        if (!limits_.infinite && !limits_.depth && timer_.elapsed() > timer_.optimum_time() / 2)
+            break;
+    }
+
+    // Fallback: if no best move found (e.g. stopped during depth 1), pick any legal move
+    if (!best_move) {
+        MoveList pseudo;
+        generate_moves(*pos_, pseudo);
+        for (const auto& sm : pseudo) {
+            if (pos_->is_legal(sm.move)) {
+                best_move = sm.move;
+                break;
+            }
+        }
+    }
+
+    if (on_bestmove)
+        on_bestmove(best_move);
+}
+
+void Search::stop() {
+    stopped = true;
+}
+
+int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
+    if (stopped) return 0;
+
+    bool is_pv = (beta - alpha) > 1;
+    bool in_check = pos_->is_in_check();
+    bool is_root = (ply == 0);
+
+    pv_length_[ply] = 0;
+
+    // Check extension
+    if (in_check) depth++;
+
+    // Drop into quiescence
+    if (depth <= 0) return quiescence(alpha, beta, ply);
+
+    nodes_++;
+    check_time();
+    if (stopped) return 0;
+
+    // Draw detection
+    if (!is_root && pos_->is_draw())
+        return VALUE_DRAW;
+
+    if (ply >= MAX_PLY - 1)
+        return Eval::evaluate(*pos_);
+
+    // Transposition table lookup
+    bool tt_hit;
+    TTEntry* tte = TT.probe(pos_->key(), tt_hit);
+    Move tt_move = tt_hit ? tte->move() : MOVE_NONE;
+    int tt_value = tt_hit ? (int)tte->value : VALUE_NONE;
+    int tt_eval = tt_hit ? (int)tte->eval : VALUE_NONE;
+
+    // TT cutoff (skip when in singular extension search)
+    if (!is_pv && tt_hit && tte->depth >= depth && !stack_[ply].excluded) {
+        if ((tte->bound == BOUND_EXACT)
+            || (tte->bound == BOUND_LOWER && tt_value >= beta)
+            || (tte->bound == BOUND_UPPER && tt_value <= alpha)) {
+            return tt_value;
+        }
+    }
+
+    // Internal Iterative Reduction (IIR)
+    if (depth >= 4 && !tt_move)
+        depth--;
+
+    // Static evaluation
+    int static_eval;
+    if (in_check) {
+        static_eval = -VALUE_INFINITE;
+    } else if (tt_eval != VALUE_NONE) {
+        static_eval = tt_eval;
+    } else {
+        static_eval = Eval::evaluate(*pos_);
+    }
+
+    stack_[ply].static_eval = static_eval;
+
+    // Improving flag: are we doing better than 2 plies ago?
+    bool improving = !in_check && ply >= 2
+        && static_eval > stack_[ply - 2].static_eval;
+
+    // Reverse Futility Pruning (Static Null Move Pruning)
+    if (!is_pv && !in_check && depth <= 7
+        && static_eval - 80 * depth >= beta
+        && static_eval < VALUE_MATE_IN_MAX_PLY)
+        return static_eval;
+
+    // Razoring
+    if (!is_pv && !in_check && depth <= 3
+        && static_eval + 300 * depth <= alpha) {
+        int razor_score = quiescence(alpha, beta, ply);
+        if (razor_score <= alpha)
+            return razor_score;
+    }
+
+    // Null move pruning
+    bool has_non_pawn = pos_->pieces(pos_->side_to_move()) & ~pos_->pieces(PAWN) & ~pos_->pieces(KING);
+    if (!is_pv && !in_check && do_null && depth >= 3
+        && static_eval >= beta
+        && has_non_pawn
+        && static_eval >= beta - 20 * depth) {
+        int R = 3 + depth / 6;
+        StateInfo st;
+        pos_->do_null_move(st);
+        int null_score = -alpha_beta(-beta, -beta + 1, depth - R - 1, ply + 1, false);
+        pos_->undo_null_move();
+        if (stopped) return 0;
+        if (null_score >= beta) {
+            if (null_score >= VALUE_MATE_IN_MAX_PLY)
+                null_score = beta; // Don't return unproven mate
+            return null_score;
+        }
+    }
+
+    // Futility pruning condition
+    bool futility_pruning = !is_pv && !in_check && depth <= 8
+                          && static_eval + (improving ? 120 : 180) * depth <= alpha;
+
+    // Look up countermove from previous ply
+    Move countermove = MOVE_NONE;
+    if (ply > 0 && stack_[ply - 1].current_move) {
+        Piece prev_piece = pos_->piece_on(stack_[ply - 1].current_move.to());
+        Square prev_to = stack_[ply - 1].current_move.to();
+        if (prev_piece != NO_PIECE)
+            countermove = countermoves_[prev_piece][prev_to];
+    }
+
+    // Move loop
+    MovePicker mp(*pos_, tt_move, killers_[ply][0], killers_[ply][1], countermove, history_);
+    Move best_move = MOVE_NONE;
+    int best_score = -VALUE_INFINITE;
+    int move_count = 0;
+    Move quiets_searched[64];
+    int quiet_count = 0;
+    Move move;
+
+    while ((move = mp.next_move()) != MOVE_NONE) {
+        // Skip excluded move (for singular extension search)
+        if (move == stack_[ply].excluded)
+            continue;
+
+        move_count++;
+
+        bool is_capture = pos_->piece_on(move.to()) != NO_PIECE || move.type() == EN_PASSANT;
+        bool is_promotion = move.type() == PROMOTION;
+        bool gives_check = pos_->gives_check(move);
+
+        // Futility pruning
+        if (futility_pruning && move_count > 1 && !is_capture && !is_promotion && !gives_check)
+            continue;
+
+        // Late Move Pruning
+        if (!is_pv && !in_check && depth <= 3 && move_count > (improving ? 3 : 2) + depth * depth
+            && !is_capture && !is_promotion && !gives_check)
+            continue;
+
+        // SEE pruning
+        if (!is_pv && depth <= 6 && move_count > 1 && !is_promotion) {
+            if (!is_capture && !gives_check && !pos_->see_ge(move, -20 * depth * depth))
+                continue;
+            if (is_capture && !pos_->see_ge(move, -100 * depth))
+                continue;
+        }
+
+        // Track quiet moves for history malus
+        if (!is_capture && quiet_count < 64)
+            quiets_searched[quiet_count++] = move;
+
+        // Extension placeholder (singular extensions disabled for now)
+        int extension = 0;
+
+        // Store current move in stack for countermove lookups
+        stack_[ply].current_move = move;
+
+        StateInfo st;
+        pos_->do_move(move, st);
+
+        int score;
+        int new_depth = depth - 1 + extension;
+
+        // Late Move Reductions
+        if (depth >= 3 && move_count > 1 && !is_capture && !is_promotion) {
+            int R = LMR_TABLE[std::min(depth, 63)][std::min(move_count, 63)];
+            if (!is_pv) R++;
+            if (gives_check) R--;
+            // History-based LMR adjustment (side flipped after do_move)
+            int hist = history_.get(~pos_->side_to_move(), move);
+            R -= hist / 8192;
+            R = std::max(0, std::min(R, depth - 2));
+
+            // Reduced depth search
+            score = -alpha_beta(-alpha - 1, -alpha, new_depth - R, ply + 1, true);
+
+            // Re-search at full depth if it beats alpha
+            if (score > alpha && R > 0)
+                score = -alpha_beta(-alpha - 1, -alpha, new_depth, ply + 1, true);
+        } else if (!is_pv || move_count > 1) {
+            // PVS null-window search
+            score = -alpha_beta(-alpha - 1, -alpha, new_depth, ply + 1, true);
+        } else {
+            score = alpha + 1; // Ensure full search for first move in PV
+        }
+
+        // Full PV search if needed
+        if (is_pv && (move_count == 1 || score > alpha))
+            score = -alpha_beta(-beta, -alpha, new_depth, ply + 1, true);
+
+        pos_->undo_move(move);
+
+        if (stopped) return 0;
+
+        if (score > best_score) {
+            best_score = score;
+            best_move = move;
+
+            if (score > alpha) {
+                alpha = score;
+
+                // Update PV
+                pv_table_[ply][0] = move;
+                for (int i = 0; i < pv_length_[ply + 1]; ++i)
+                    pv_table_[ply][i + 1] = pv_table_[ply + 1][i];
+                pv_length_[ply] = 1 + pv_length_[ply + 1];
+
+                if (score >= beta) {
+                    // Update killers and history for quiet moves
+                    if (!is_capture) {
+                        if (killers_[ply][0] != move) {
+                            killers_[ply][1] = killers_[ply][0];
+                            killers_[ply][0] = move;
+                        }
+                        // Update countermove
+                        if (ply > 0 && stack_[ply - 1].current_move) {
+                            Piece prev_piece = pos_->piece_on(stack_[ply - 1].current_move.to());
+                            Square prev_to = stack_[ply - 1].current_move.to();
+                            if (prev_piece != NO_PIECE)
+                                countermoves_[prev_piece][prev_to] = move;
+                        }
+                        // Update history: bonus for cutoff move
+                        int bonus = depth * depth;
+                        history_.update(pos_->side_to_move(), move, bonus);
+                        // History malus: penalize all previously searched quiets
+                        for (int i = 0; i < quiet_count - 1; i++)
+                            history_.update(pos_->side_to_move(), quiets_searched[i], -bonus);
+                    }
+                    break; // Beta cutoff
+                }
+            }
+        }
+    }
+
+    // Checkmate / stalemate detection
+    if (move_count == 0) {
+        if (in_check)
+            return -VALUE_MATE + ply; // Checkmate
+        return VALUE_DRAW; // Stalemate
+    }
+
+    // Store in TT
+    Bound bound = best_score >= beta  ? BOUND_LOWER :
+                  best_score > alpha - 1 ? BOUND_EXACT : BOUND_UPPER;
+    // For PV nodes that improved alpha, it's EXACT
+    if (is_pv && best_move)
+        bound = BOUND_EXACT;
+    else if (best_score >= beta)
+        bound = BOUND_LOWER;
+    else
+        bound = BOUND_UPPER;
+
+    tte->save(pos_->key(), best_score, bound, depth, best_move, static_eval, TT.generation());
+
+    return best_score;
+}
+
+int Search::quiescence(int alpha, int beta, int ply) {
+    if (stopped) return 0;
+    nodes_++;
+    check_time();
+    if (stopped) return 0;
+
+    if (ply >= MAX_PLY - 1)
+        return Eval::evaluate(*pos_);
+
+    bool in_check = pos_->is_in_check();
+    int stand_pat;
+
+    if (in_check) {
+        stand_pat = -VALUE_INFINITE;
+    } else {
+        stand_pat = Eval::evaluate(*pos_);
+        if (stand_pat >= beta) return stand_pat;
+        if (stand_pat > alpha) alpha = stand_pat;
+    }
+
+    // TT probe in qsearch
+    bool tt_hit;
+    TTEntry* tte = TT.probe(pos_->key(), tt_hit);
+    Move tt_move = tt_hit ? tte->move() : MOVE_NONE;
+
+    int best_score = stand_pat;
+
+    // In check: generate all legal moves (evasions), but limit depth
+    if (in_check) {
+        MoveList pseudo;
+        generate_moves(*pos_, pseudo);
+
+        int move_count = 0;
+        for (const auto& sm : pseudo) {
+            if (!pos_->is_legal(sm.move)) continue;
+            move_count++;
+
+            StateInfo st;
+            pos_->do_move(sm.move, st);
+            int score = -quiescence(-beta, -alpha, ply + 1);
+            pos_->undo_move(sm.move);
+
+            if (score > best_score) {
+                best_score = score;
+                if (score > alpha) {
+                    alpha = score;
+                    if (score >= beta) return score;
+                }
+            }
+        }
+
+        if (move_count == 0)
+            return -VALUE_MATE + ply;
+
+        return best_score;
+    }
+
+    // Normal qsearch: captures only
+    MovePicker mp(*pos_, tt_move);
+    Move move;
+
+    while ((move = mp.next_move()) != MOVE_NONE) {
+        // Delta pruning
+        int captured_value = PieceValue[type_of(pos_->piece_on(move.to()))];
+        if (move.type() == EN_PASSANT) captured_value = PieceValue[PAWN];
+        if (move.type() == PROMOTION) captured_value += PieceValue[move.promotion_type()] - PieceValue[PAWN];
+        if (stand_pat + captured_value + 200 < alpha)
+            continue;
+
+        if (!pos_->is_legal(move)) continue;
+
+        StateInfo st;
+        pos_->do_move(move, st);
+        int score = -quiescence(-beta, -alpha, ply + 1);
+        pos_->undo_move(move);
+
+        if (score > best_score) {
+            best_score = score;
+            if (score > alpha) {
+                alpha = score;
+                if (score >= beta) return score;
+            }
+        }
+    }
+
+    return best_score;
+}
