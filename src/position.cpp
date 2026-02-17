@@ -316,6 +316,10 @@ bool Position::is_pseudo_legal(Move m) const {
 
     // Normal moves - check piece can reach target
     if (pt == PAWN) {
+        // Pawn reaching promotion rank MUST be a PROMOTION move type
+        Rank promo_rank = (us == WHITE) ? RANK_8 : RANK_1;
+        if (rank_of(to) == promo_rank && m.type() != PROMOTION)
+            return false;
         // Pawn captures
         if (BB::PawnAttacks[us][from] & BB::square_bb(to)) {
             // Must be a capture (not EP, handled above)

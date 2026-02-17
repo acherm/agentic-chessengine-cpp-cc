@@ -1,5 +1,7 @@
 #include "evaluate.h"
 #include "bitboard.h"
+#include <algorithm>
+#include <cstdlib>
 
 namespace Eval {
 
@@ -258,6 +260,15 @@ int evaluate(const Position& pos) {
             if (!(all_pawns[~c] & passed_pawn_mask(c, s))) {
                 mg[c] += PASSED_PAWN_BONUS_MG[r];
                 eg[c] += PASSED_PAWN_BONUS_EG[r];
+
+                // King distance bonus (EG only, capped conservatively)
+                Square own_ksq = pos.king_square(c);
+                Square enemy_ksq = pos.king_square(~c);
+                int own_dist = std::max(std::abs(file_of(own_ksq) - f),
+                                        std::abs(rank_of(own_ksq) - rank_of(s)));
+                int enemy_dist = std::max(std::abs(file_of(enemy_ksq) - f),
+                                          std::abs(rank_of(enemy_ksq) - rank_of(s)));
+                eg[c] += std::max(-10, std::min(15, (enemy_dist - own_dist) * 2));
             }
         }
     }

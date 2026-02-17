@@ -164,12 +164,14 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
     Move tt_move = tt_hit ? tte->move() : MOVE_NONE;
     int tt_value = tt_hit ? (int)tte->value : VALUE_NONE;
     int tt_eval = tt_hit ? (int)tte->eval : VALUE_NONE;
+    int tt_depth = tt_hit ? (int)tte->depth : 0;
+    uint8_t tt_bound = tt_hit ? tte->bound : BOUND_NONE;
 
     // TT cutoff (skip when in singular extension search)
-    if (!is_pv && tt_hit && tte->depth >= depth && !stack_[ply].excluded) {
-        if ((tte->bound == BOUND_EXACT)
-            || (tte->bound == BOUND_LOWER && tt_value >= beta)
-            || (tte->bound == BOUND_UPPER && tt_value <= alpha)) {
+    if (!is_pv && tt_hit && tt_depth >= depth && !stack_[ply].excluded) {
+        if ((tt_bound == BOUND_EXACT)
+            || (tt_bound == BOUND_LOWER && tt_value >= beta)
+            || (tt_bound == BOUND_UPPER && tt_value <= alpha)) {
             return tt_value;
         }
     }
@@ -196,7 +198,7 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
 
     // Reverse Futility Pruning (Static Null Move Pruning)
     if (!is_pv && !in_check && depth <= 7
-        && static_eval - 80 * depth >= beta
+        && static_eval - (improving ? 85 : 70) * depth >= beta
         && static_eval < VALUE_MATE_IN_MAX_PLY)
         return static_eval;
 
@@ -214,7 +216,8 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
         && static_eval >= beta
         && has_non_pawn
         && static_eval >= beta - 20 * depth) {
-        int R = 3 + depth / 6;
+        int R = 3 + depth / 3 + std::min(3, (static_eval - beta) / 200);
+        if (!improving) R++;
         StateInfo st;
         pos_->do_null_move(st);
         int null_score = -alpha_beta(-beta, -beta + 1, depth - R - 1, ply + 1, false);
@@ -224,6 +227,23 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
             if (null_score >= VALUE_MATE_IN_MAX_PLY)
                 null_score = beta; // Don't return unproven mate
             return null_score;
+        }
+    }
+
+    // Probcut
+    if (!is_pv && !in_check && depth >= 5
+        && std::abs(beta) < VALUE_MATE_IN_MAX_PLY) {
+        int rbeta = beta + 200;
+        MovePicker pc_mp(*pos_, tt_move);
+        Move pc_move;
+        while ((pc_move = pc_mp.next_move()) != MOVE_NONE) {
+            if (!pos_->is_legal(pc_move)) continue;
+            StateInfo st;
+            pos_->do_move(pc_move, st);
+            int pc_score = -alpha_beta(-rbeta, -rbeta + 1, depth - 4, ply + 1, false);
+            pos_->undo_move(pc_move);
+            if (stopped) return 0;
+            if (pc_score >= rbeta) return pc_score;
         }
     }
 
@@ -238,6 +258,12 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
         Square prev_to = stack_[ply - 1].current_move.to();
         if (prev_piece != NO_PIECE)
             countermove = countermoves_[prev_piece][prev_to];
+    }
+
+    // Killer move aging
+    if (ply + 2 < MAX_PLY) {
+        killers_[ply + 2][0] = MOVE_NONE;
+        killers_[ply + 2][1] = MOVE_NONE;
     }
 
     // Move loop
@@ -281,8 +307,28 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
         if (!is_capture && quiet_count < 64)
             quiets_searched[quiet_count++] = move;
 
-        // Extension placeholder (singular extensions disabled for now)
+        // Singular extensions
         int extension = 0;
+        if (depth >= 8
+            && move == tt_move
+            && !is_root
+            && !stack_[ply].excluded
+            && tt_hit
+            && tt_depth >= depth - 3
+            && (tt_bound & BOUND_LOWER)
+            && tt_value != VALUE_NONE
+            && std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY)
+        {
+            int singular_beta = tt_value - 3 * depth;
+            int singular_depth = (depth - 1) / 2;
+            stack_[ply].excluded = move;
+            int singular_score = alpha_beta(singular_beta - 1, singular_beta,
+                                             singular_depth, ply, do_null);
+            stack_[ply].excluded = MOVE_NONE;
+            if (stopped) return 0;
+            if (singular_score < singular_beta)
+                extension = 1;
+        }
 
         // Store current move in stack for countermove lookups
         stack_[ply].current_move = move;
@@ -298,6 +344,7 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
             int R = LMR_TABLE[std::min(depth, 63)][std::min(move_count, 63)];
             if (!is_pv) R++;
             if (gives_check) R--;
+            if (!improving) R++;
             // History-based LMR adjustment (side flipped after do_move)
             int hist = history_.get(~pos_->side_to_move(), move);
             R -= hist / 8192;
@@ -396,25 +443,39 @@ int Search::quiescence(int alpha, int beta, int ply) {
     if (ply >= MAX_PLY - 1)
         return Eval::evaluate(*pos_);
 
+    int orig_alpha = alpha;
     bool in_check = pos_->is_in_check();
-    int stand_pat;
 
+    // TT probe
+    bool tt_hit;
+    TTEntry* tte = TT.probe(pos_->key(), tt_hit);
+    Move tt_move = tt_hit ? tte->move() : MOVE_NONE;
+    int tt_value = tt_hit ? (int)tte->value : VALUE_NONE;
+
+    // TT cutoff (not when in check — need to verify no mate)
+    if (tt_hit && !in_check) {
+        if ((tte->bound == BOUND_EXACT)
+            || (tte->bound == BOUND_LOWER && tt_value >= beta)
+            || (tte->bound == BOUND_UPPER && tt_value <= alpha))
+            return tt_value;
+    }
+
+    int stand_pat;
     if (in_check) {
         stand_pat = -VALUE_INFINITE;
     } else {
         stand_pat = Eval::evaluate(*pos_);
-        if (stand_pat >= beta) return stand_pat;
+        if (stand_pat >= beta) {
+            tte->save(pos_->key(), stand_pat, BOUND_LOWER, 0, MOVE_NONE, stand_pat, TT.generation());
+            return stand_pat;
+        }
         if (stand_pat > alpha) alpha = stand_pat;
     }
 
-    // TT probe in qsearch
-    bool tt_hit;
-    TTEntry* tte = TT.probe(pos_->key(), tt_hit);
-    Move tt_move = tt_hit ? tte->move() : MOVE_NONE;
-
     int best_score = stand_pat;
+    Move best_qmove = MOVE_NONE;
 
-    // In check: generate all legal moves (evasions), but limit depth
+    // In check: generate all legal moves (evasions)
     if (in_check) {
         MoveList pseudo;
         generate_moves(*pos_, pseudo);
@@ -431,9 +492,10 @@ int Search::quiescence(int alpha, int beta, int ply) {
 
             if (score > best_score) {
                 best_score = score;
+                best_qmove = sm.move;
                 if (score > alpha) {
                     alpha = score;
-                    if (score >= beta) return score;
+                    if (score >= beta) break;
                 }
             }
         }
@@ -441,6 +503,9 @@ int Search::quiescence(int alpha, int beta, int ply) {
         if (move_count == 0)
             return -VALUE_MATE + ply;
 
+        Bound bound = best_score >= beta ? BOUND_LOWER :
+                      best_score > orig_alpha ? BOUND_EXACT : BOUND_UPPER;
+        tte->save(pos_->key(), best_score, bound, 0, best_qmove, -VALUE_INFINITE, TT.generation());
         return best_score;
     }
 
@@ -465,12 +530,17 @@ int Search::quiescence(int alpha, int beta, int ply) {
 
         if (score > best_score) {
             best_score = score;
+            best_qmove = move;
             if (score > alpha) {
                 alpha = score;
-                if (score >= beta) return score;
+                if (score >= beta) break;
             }
         }
     }
 
+    // TT storage
+    Bound bound = best_score >= beta ? BOUND_LOWER :
+                  best_score > orig_alpha ? BOUND_EXACT : BOUND_UPPER;
+    tte->save(pos_->key(), best_score, bound, 0, best_qmove, stand_pat, TT.generation());
     return best_score;
 }
