@@ -1,8 +1,13 @@
 #include "movepick.h"
 
 MovePicker::MovePicker(const Position& pos, Move ttMove, Move killer1, Move killer2,
-                       Move countermove, const SearchHistory& history)
+                       Move countermove, const SearchHistory& history,
+                       const CaptureHistory* cap_history,
+                       const ContinuationHistory* cont_history,
+                       Piece prev_piece, Square prev_to)
     : pos_(pos), tt_move_(ttMove), countermove_(countermove), history_(&history),
+      capture_history_(cap_history), cont_history_(cont_history),
+      prev_piece_(prev_piece), prev_to_(prev_to),
       stage_(TT_MOVE), qsearch_(false), cap_idx_(0), quiet_idx_(0), killer_idx_(0)
 {
     killers_[0] = killer1;
@@ -14,6 +19,8 @@ MovePicker::MovePicker(const Position& pos, Move ttMove, Move killer1, Move kill
 
 MovePicker::MovePicker(const Position& pos, Move ttMove)
     : pos_(pos), tt_move_(ttMove), countermove_(MOVE_NONE), history_(nullptr),
+      capture_history_(nullptr), cont_history_(nullptr),
+      prev_piece_(NO_PIECE), prev_to_(SQ_A1),
       stage_(TT_MOVE), qsearch_(true), cap_idx_(0), quiet_idx_(0), killer_idx_(0)
 {
     killers_[0] = killers_[1] = MOVE_NONE;
@@ -31,6 +38,11 @@ void MovePicker::score_captures() {
             captures_.moves[i].score += PieceValue[m.promotion_type()] * 10;
         if (m.type() == EN_PASSANT)
             captures_.moves[i].score = PieceValue[PAWN] * 10 - PieceValue[PAWN];
+        // Add capture history bonus
+        if (capture_history_) {
+            PieceType cap_pt = (m.type() == EN_PASSANT) ? PAWN : captured;
+            captures_.moves[i].score += capture_history_->get(pos_.piece_on(m.from()), m.to(), cap_pt) / 8;
+        }
     }
 }
 
@@ -38,7 +50,13 @@ void MovePicker::score_quiets() {
     if (!history_) return;
     for (int i = 0; i < quiets_.count; ++i) {
         Move m = quiets_.moves[i].move;
-        quiets_.moves[i].score = history_->get(pos_.side_to_move(), m);
+        int score = history_->get(pos_.side_to_move(), m);
+        // Add continuation history bonus
+        if (cont_history_ && prev_piece_ != NO_PIECE) {
+            score += cont_history_->get(prev_piece_, prev_to_,
+                                        pos_.piece_on(m.from()), m.to()) / 2;
+        }
+        quiets_.moves[i].score = score;
     }
 }
 

@@ -49,6 +49,12 @@ private:
     // History heuristic
     SearchHistory history_;
 
+    // Capture history
+    CaptureHistory capture_history_;
+
+    // Continuation history (1-ply)
+    ContinuationHistory continuation_history_;
+
     // PV table
     Move pv_table_[MAX_PLY][MAX_PLY];
     int pv_length_[MAX_PLY];

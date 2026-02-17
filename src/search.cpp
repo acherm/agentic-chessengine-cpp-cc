@@ -26,6 +26,8 @@ void Search::clear() {
     std::memset(killers_, 0, sizeof(killers_));
     std::memset(countermoves_, 0, sizeof(countermoves_));
     history_.clear();
+    capture_history_.clear();
+    continuation_history_.clear();
     std::memset(pv_table_, 0, sizeof(pv_table_));
     std::memset(pv_length_, 0, sizeof(pv_length_));
 }
@@ -155,6 +157,22 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
     if (!is_root && pos_->is_draw())
         return VALUE_DRAW;
 
+    // Mate distance pruning
+    {
+        int mating_score = VALUE_MATE - ply;
+        if (mating_score < beta) {
+            beta = mating_score;
+            if (alpha >= mating_score)
+                return mating_score;
+        }
+        int mated_score = -VALUE_MATE + ply;
+        if (mated_score > alpha) {
+            alpha = mated_score;
+            if (beta <= mated_score)
+                return mated_score;
+        }
+    }
+
     if (ply >= MAX_PLY - 1)
         return Eval::evaluate(*pos_);
 
@@ -251,11 +269,13 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
     bool futility_pruning = !is_pv && !in_check && depth <= 8
                           && static_eval + (improving ? 120 : 180) * depth <= alpha;
 
-    // Look up countermove from previous ply
+    // Look up countermove and previous move info for continuation history
     Move countermove = MOVE_NONE;
+    Piece prev_piece = NO_PIECE;
+    Square prev_to = SQ_A1;
     if (ply > 0 && stack_[ply - 1].current_move) {
-        Piece prev_piece = pos_->piece_on(stack_[ply - 1].current_move.to());
-        Square prev_to = stack_[ply - 1].current_move.to();
+        prev_piece = pos_->piece_on(stack_[ply - 1].current_move.to());
+        prev_to = stack_[ply - 1].current_move.to();
         if (prev_piece != NO_PIECE)
             countermove = countermoves_[prev_piece][prev_to];
     }
@@ -267,12 +287,17 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
     }
 
     // Move loop
-    MovePicker mp(*pos_, tt_move, killers_[ply][0], killers_[ply][1], countermove, history_);
+    MovePicker mp(*pos_, tt_move, killers_[ply][0], killers_[ply][1], countermove, history_,
+                  &capture_history_, &continuation_history_, prev_piece, prev_to);
     Move best_move = MOVE_NONE;
     int best_score = -VALUE_INFINITE;
     int move_count = 0;
     Move quiets_searched[64];
     int quiet_count = 0;
+    Move captures_searched[64];
+    Piece cap_pieces[64];         // piece that moved (for capture history)
+    PieceType cap_victims[64];    // captured piece type
+    int capture_count = 0;
     Move move;
 
     while ((move = mp.next_move()) != MOVE_NONE) {
@@ -290,10 +315,15 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
         if (futility_pruning && move_count > 1 && !is_capture && !is_promotion && !gives_check)
             continue;
 
-        // Late Move Pruning
-        if (!is_pv && !in_check && depth <= 3 && move_count > (improving ? 3 : 2) + depth * depth
-            && !is_capture && !is_promotion && !gives_check)
-            continue;
+        // Late Move Pruning (extended to depth <= 8)
+        {
+            static constexpr int LMP_THRESHOLD[9] = { 0, 5, 8, 13, 20, 29, 40, 53, 68 };
+            if (!is_pv && !in_check && depth <= 8 && !is_capture && !is_promotion && !gives_check) {
+                int lmp_limit = LMP_THRESHOLD[depth] + (improving ? depth : 0);
+                if (move_count > lmp_limit)
+                    continue;
+            }
+        }
 
         // SEE pruning
         if (!is_pv && depth <= 6 && move_count > 1 && !is_promotion) {
@@ -303,9 +333,27 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
                 continue;
         }
 
+        // History pruning: skip quiets with terrible history at low depths
+        if (!is_pv && depth <= 4 && !is_capture && !is_promotion && !gives_check && move_count > 1) {
+            int hist = history_.get(pos_->side_to_move(), move);
+            if (hist < -1024 * depth)
+                continue;
+        }
+
         // Track quiet moves for history malus
         if (!is_capture && quiet_count < 64)
             quiets_searched[quiet_count++] = move;
+
+        // Track captures for capture history malus
+        Piece moving_piece = pos_->piece_on(move.from());
+        PieceType captured_pt = NO_PIECE_TYPE;
+        if (is_capture && capture_count < 64) {
+            captured_pt = (move.type() == EN_PASSANT) ? PAWN : type_of(pos_->piece_on(move.to()));
+            captures_searched[capture_count] = move;
+            cap_pieces[capture_count] = moving_piece;
+            cap_victims[capture_count] = captured_pt;
+            capture_count++;
+        }
 
         // Singular extensions
         int extension = 0;
@@ -348,6 +396,11 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
             // History-based LMR adjustment (side flipped after do_move)
             int hist = history_.get(~pos_->side_to_move(), move);
             R -= hist / 8192;
+            // Continuation history LMR adjustment
+            if (prev_piece != NO_PIECE) {
+                int cont_hist = continuation_history_.get(prev_piece, prev_to, moving_piece, move.to());
+                R -= cont_hist / 16384;
+            }
             R = std::max(0, std::min(R, depth - 2));
 
             // Reduced depth search
@@ -385,25 +438,34 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
                 pv_length_[ply] = 1 + pv_length_[ply + 1];
 
                 if (score >= beta) {
+                    int bonus = depth * depth;
                     // Update killers and history for quiet moves
                     if (!is_capture) {
                         if (killers_[ply][0] != move) {
                             killers_[ply][1] = killers_[ply][0];
                             killers_[ply][0] = move;
                         }
-                        // Update countermove
-                        if (ply > 0 && stack_[ply - 1].current_move) {
-                            Piece prev_piece = pos_->piece_on(stack_[ply - 1].current_move.to());
-                            Square prev_to = stack_[ply - 1].current_move.to();
-                            if (prev_piece != NO_PIECE)
-                                countermoves_[prev_piece][prev_to] = move;
-                        }
+                        // Update countermove (reuse prev_piece/prev_to from above)
+                        if (prev_piece != NO_PIECE)
+                            countermoves_[prev_piece][prev_to] = move;
                         // Update history: bonus for cutoff move
-                        int bonus = depth * depth;
                         history_.update(pos_->side_to_move(), move, bonus);
                         // History malus: penalize all previously searched quiets
                         for (int i = 0; i < quiet_count - 1; i++)
                             history_.update(pos_->side_to_move(), quiets_searched[i], -bonus);
+                        // Continuation history: update for cutoff quiet
+                        if (prev_piece != NO_PIECE) {
+                            continuation_history_.update(prev_piece, prev_to, moving_piece, move.to(), bonus);
+                            for (int i = 0; i < quiet_count - 1; i++) {
+                                Piece qpc = pos_->piece_on(quiets_searched[i].from());
+                                continuation_history_.update(prev_piece, prev_to, qpc, quiets_searched[i].to(), -bonus);
+                            }
+                        }
+                    } else {
+                        // Capture history: bonus for cutoff capture, malus for prior captures
+                        capture_history_.update(moving_piece, move.to(), captured_pt, bonus);
+                        for (int i = 0; i < capture_count - 1; i++)
+                            capture_history_.update(cap_pieces[i], captures_searched[i].to(), cap_victims[i], -bonus);
                     }
                     break; // Beta cutoff
                 }

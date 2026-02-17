@@ -366,6 +366,12 @@ int evaluate(const Position& pos) {
         }
     }
 
+    // Tempo bonus: small bonus for having the move
+    static constexpr int TEMPO_MG = 15;
+    static constexpr int TEMPO_EG = 10;
+    mg[pos.side_to_move()] += TEMPO_MG;
+    eg[pos.side_to_move()] += TEMPO_EG;
+
     int mg_score = mg[pos.side_to_move()] - mg[~pos.side_to_move()];
     int eg_score = eg[pos.side_to_move()] - eg[~pos.side_to_move()];
 
