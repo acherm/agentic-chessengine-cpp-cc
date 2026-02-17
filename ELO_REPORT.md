@@ -2,17 +2,35 @@
 
 ## Summary
 
-**Estimated strength: ~1900-1920 Elo** (up from ~1850 after Batch 2, ~1650 baseline)
+**Estimated strength: ~1946 Elo** (up from ~1920 after Batch 3, ~1650 baseline)
 
 Claudius is a UCI-compatible chess engine written in C++17 with magic bitboards,
-tapered PeSTO evaluation, and a full alpha-beta search framework. Three batches
-of search improvements brought the engine from ~1650 to ~1920 Elo, a gain of
-approximately +270 Elo.
+tapered PeSTO evaluation, and a full alpha-beta search framework. Four batches
+of improvements brought the engine from ~1650 to ~1946 Elo, a gain of
+approximately +296 Elo.
 
-## Benchmark Results (Batch 3 — Latest)
+## Benchmark Results (Batch 4 — Latest)
 
 Full benchmark run: 200 games across 5 skill levels, `cutechess-cli`,
 tc=10+0.1s, 64MB hash, single-threaded, sequential.
+
+| Opponent    | UCI_Elo | Games | W-L-D   | Score  | Elo diff       | Est Elo |
+|-------------|---------|-------|---------|--------|----------------|---------|
+| SF Skill 5  | 1500    | 40    | 36-4-0  | 90.0%  | +382 +/- 179   | 1882    |
+| SF Skill 7  | 1600    | 40    | 34-5-1  | 86.2%  | +319 +/- 152   | 1919    |
+| SF Skill 10 | 1800    | 40    | 25-15-0 | 62.5%  | +89 +/- 111    | 1889    |
+| SF Skill 12 | 2000    | 40    | 16-24-0 | 40.0%  | -70 +/- 110    | 1930    |
+| SF Skill 14 | 2200    | 40    | 13-26-1 | 33.8%  | -117 +/- 112   | 2083    |
+
+- **Weighted Elo estimate: ~1946**
+- **Simple average: ~1940**
+- Zero illegal moves across all 200 games.
+
+The engine dominates sub-1800 opponents, is competitive at 1800 (62.5%),
+scores 40% at 2000, and 34% at 2200. The crossover point (50%) sits around
+~1920-1950 Elo.
+
+### Batch 3 Results (previous)
 
 | Opponent    | UCI_Elo | Games | W-L-D   | Score  | Elo diff       | Est Elo |
 |-------------|---------|-------|---------|--------|----------------|---------|
@@ -22,13 +40,7 @@ tc=10+0.1s, 64MB hash, single-threaded, sequential.
 | SF Skill 12 | 2000    | 40    | 15-24-1 | 38.8%  | -80 +/- 109    | 1920    |
 | SF Skill 14 | 2200    | 40    | 7-11-0  | 38.9%  | -79 +/- 165    | 2121    |
 
-- **Weighted Elo estimate: ~1895**
-- **Simple average: ~1920**
-- Zero illegal moves across all 200 games.
-
-The engine dominates sub-1800 opponents, is competitive at 1800 (65%),
-and starts losing at 2000 (39%). The crossover point (50%) sits around
-~1900-1920 Elo.
+Weighted Elo estimate: ~1895. Simple average: ~1920.
 
 ### Batch 2 Results (previous)
 
@@ -56,6 +68,7 @@ Baseline:  ~1650 Elo
 Batch 1:   ~1750 Elo  (+100)  — Search pruning (RFP, razoring, IIR, SEE)
 Batch 2:   ~1850 Elo  (+100)  — Move ordering (countermove, history LMR/malus)
 Batch 3:   ~1920 Elo  (+70)   — Advanced search (singular ext, probcut, QS TT, NMP/RFP/LMR tuning)
+Batch 4:   ~1946 Elo  (+26)   — History tables + pruning (capture/continuation hist, MDP, LMP, tempo)
 ```
 
 ## Search Features
@@ -82,6 +95,18 @@ Batch 3:   ~1920 Elo  (+70)   — Advanced search (singular ext, probcut, QS TT,
 - **Probcut** — at depth >= 5, try captures with rbeta = beta + 200 at depth - 4
 - **Killer move aging** — clear killers at ply + 2 before move loop
 
+### Batch 4: History Tables + Pruning (+26 Elo)
+- **Mate distance pruning** — prune when a shorter mating line is already found
+- **Tempo bonus** — +15cp MG, +10cp EG for the side to move (eval)
+- **Extended Late Move Pruning** — expanded from depth<=3 to depth<=8 with tuned
+  lookup table thresholds (`{ 0, 5, 8, 13, 20, 29, 40, 53, 68 }`)
+- **History quiet pruning** — skip quiet moves with history below -1024*depth at depth<=4
+- **Capture history** — new `[piece][to][captured_type]` table with gravity updates;
+  integrated into MVV-LVA scoring (+bonus/8) and updated with bonus/malus on cutoff
+- **Continuation history (1-ply)** — new 4MB `[prev_piece][prev_to][cur_piece][cur_to]`
+  table; used in quiet move scoring (+cont/2), LMR adjustment (-cont/16384), and
+  updated with bonus/malus on quiet cutoffs
+
 ### Bug fix: is_pseudo_legal pawn promotion validation
 QSearch TT writes increased hash collision risk. A TT collision could produce a
 NORMAL-type pawn-to-backrank move that slipped through `is_pseudo_legal`. Fixed
@@ -97,6 +122,7 @@ The evaluation uses the original tapered PeSTO framework:
 - Rook on open/semi-open files
 - Piece mobility (knight, bishop, rook, queen)
 - King safety: pawn shield + open file penalty (MG only)
+- **Tempo bonus**: +15cp MG, +10cp EG for the side to move
 
 ### What was tried and reverted
 
