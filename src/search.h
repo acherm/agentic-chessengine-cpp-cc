@@ -5,6 +5,7 @@
 #include "tt.h"
 #include <atomic>
 #include <functional>
+#include <memory>
 
 struct SearchInfo {
     int depth;
@@ -52,8 +53,9 @@ private:
     // Capture history
     CaptureHistory capture_history_;
 
-    // Continuation history (1-ply)
-    ContinuationHistory continuation_history_;
+    // Continuation history (1-ply and 2-ply) — heap-allocated (~4MB each)
+    std::unique_ptr<ContinuationHistory> continuation_history_;
+    std::unique_ptr<ContinuationHistory> continuation_history_2_;
 
     // PV table
     Move pv_table_[MAX_PLY][MAX_PLY];
@@ -65,6 +67,7 @@ private:
         int static_eval;
         Move current_move;
         Move excluded;
+        Piece moved_piece;
     };
     Stack stack_[MAX_PLY + 10];
 };

@@ -1,6 +1,9 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <algorithm>
+
+class Move;  // forward declaration
 
 struct SearchLimits {
     int depth = 0;          // Max depth (0 = unlimited)
@@ -25,10 +28,17 @@ public:
     int64_t optimum_time() const { return optimum_; }
     int64_t maximum_time() const { return maximum_; }
 
+    void on_iteration_complete(uint16_t best_move_raw, int score, int depth);
+    double time_scale() const { return time_scale_; }
+
     void start() { start_time_ = Clock::now(); }
 
 private:
     TimePoint start_time_;
-    int64_t optimum_ = 0; // Target time
-    int64_t maximum_ = 0; // Maximum time
+    int64_t optimum_ = 0;
+    int64_t maximum_ = 0;
+    uint16_t prev_best_move_ = 0;
+    int stability_count_ = 0;
+    int prev_score_ = 0;
+    double time_scale_ = 1.0;
 };

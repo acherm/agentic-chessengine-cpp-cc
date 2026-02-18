@@ -17,7 +17,9 @@ static void init_lmr() {
 
 static bool lmr_initialized = []{ init_lmr(); return true; }();
 
-Search::Search() : stopped(false), pos_(nullptr), nodes_(0) {
+Search::Search() : stopped(false), pos_(nullptr), nodes_(0),
+    continuation_history_(std::make_unique<ContinuationHistory>()),
+    continuation_history_2_(std::make_unique<ContinuationHistory>()) {
     (void)lmr_initialized;
     clear();
 }
@@ -27,7 +29,8 @@ void Search::clear() {
     std::memset(countermoves_, 0, sizeof(countermoves_));
     history_.clear();
     capture_history_.clear();
-    continuation_history_.clear();
+    continuation_history_->clear();
+    continuation_history_2_->clear();
     std::memset(pv_table_, 0, sizeof(pv_table_));
     std::memset(pv_length_, 0, sizeof(pv_length_));
 }
@@ -65,13 +68,14 @@ void Search::go(const SearchLimits& limits) {
 
     for (int depth = 1; depth <= max_depth; ++depth) {
         // Aspiration windows (from depth 5)
-        int delta = 25;
+        int delta = 16;
         if (depth >= 5) {
             alpha = std::max(best_score - delta, -VALUE_INFINITE);
             beta = std::min(best_score + delta, VALUE_INFINITE);
         }
 
         int score;
+        int fail_count = 0;
         while (true) {
             pv_length_[0] = 0;
             score = alpha_beta(alpha, beta, depth, 0, true);
@@ -80,13 +84,21 @@ void Search::go(const SearchLimits& limits) {
 
             // Handle aspiration window failures
             if (score <= alpha) {
+                beta = (alpha + beta) / 2;  // shrink beta on fail-low
                 alpha = std::max(score - delta, -VALUE_INFINITE);
-                delta *= 2;
+                delta += delta / 2 + 5;
+                fail_count++;
             } else if (score >= beta) {
                 beta = std::min(score + delta, VALUE_INFINITE);
-                delta *= 2;
+                delta += delta / 2 + 5;
+                fail_count++;
             } else {
                 break;
+            }
+
+            if (fail_count >= 3) {
+                alpha = -VALUE_INFINITE;
+                beta = VALUE_INFINITE;
             }
         }
 
@@ -95,6 +107,9 @@ void Search::go(const SearchLimits& limits) {
         best_score = score;
         if (pv_length_[0] > 0)
             best_move = pv_table_[0][0];
+
+        // Update time management with best-move stability
+        timer_.on_iteration_complete(best_move.raw(), score, depth);
 
         // Output info
         if (on_info) {
@@ -109,9 +124,12 @@ void Search::go(const SearchLimits& limits) {
             on_info(info);
         }
 
-        // Check if we should stop after this iteration
-        if (!limits_.infinite && !limits_.depth && timer_.elapsed() > timer_.optimum_time() / 2)
-            break;
+        // Check if we should stop after this iteration (stability-adjusted soft limit)
+        if (!limits_.infinite && !limits_.depth) {
+            int64_t soft_limit = (int64_t)(timer_.optimum_time() * timer_.time_scale() * 0.5);
+            if (timer_.elapsed() > soft_limit)
+                break;
+        }
     }
 
     // Fallback: if no best move found (e.g. stopped during depth 1), pick any legal move
@@ -244,7 +262,15 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
         if (null_score >= beta) {
             if (null_score >= VALUE_MATE_IN_MAX_PLY)
                 null_score = beta; // Don't return unproven mate
-            return null_score;
+            // Verification at high depths to catch zugzwang
+            if (depth >= 12) {
+                int v = alpha_beta(beta - 1, beta, depth - R - 1, ply, false);
+                if (stopped) return 0;
+                if (v >= beta) return null_score;
+                // Verification failed — continue search
+            } else {
+                return null_score;
+            }
         }
     }
 
@@ -274,10 +300,18 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
     Piece prev_piece = NO_PIECE;
     Square prev_to = SQ_A1;
     if (ply > 0 && stack_[ply - 1].current_move) {
-        prev_piece = pos_->piece_on(stack_[ply - 1].current_move.to());
+        prev_piece = stack_[ply - 1].moved_piece;
         prev_to = stack_[ply - 1].current_move.to();
         if (prev_piece != NO_PIECE)
             countermove = countermoves_[prev_piece][prev_to];
+    }
+
+    // 2-ply predecessor info for continuation history
+    Piece prev2_piece = NO_PIECE;
+    Square prev2_to = SQ_A1;
+    if (ply > 1 && stack_[ply - 2].current_move) {
+        prev2_piece = stack_[ply - 2].moved_piece;
+        prev2_to = stack_[ply - 2].current_move.to();
     }
 
     // Killer move aging
@@ -288,7 +322,8 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
 
     // Move loop
     MovePicker mp(*pos_, tt_move, killers_[ply][0], killers_[ply][1], countermove, history_,
-                  &capture_history_, &continuation_history_, prev_piece, prev_to);
+                  &capture_history_, continuation_history_.get(), prev_piece, prev_to,
+                  continuation_history_2_.get(), prev2_piece, prev2_to);
     Move best_move = MOVE_NONE;
     int best_score = -VALUE_INFINITE;
     int move_count = 0;
@@ -378,8 +413,9 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
                 extension = 1;
         }
 
-        // Store current move in stack for countermove lookups
+        // Store current move and piece in stack for countermove/continuation lookups
         stack_[ply].current_move = move;
+        stack_[ply].moved_piece = moving_piece;
 
         StateInfo st;
         pos_->do_move(move, st);
@@ -396,10 +432,15 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
             // History-based LMR adjustment (side flipped after do_move)
             int hist = history_.get(~pos_->side_to_move(), move);
             R -= hist / 8192;
-            // Continuation history LMR adjustment
+            // Continuation history LMR adjustment (1-ply)
             if (prev_piece != NO_PIECE) {
-                int cont_hist = continuation_history_.get(prev_piece, prev_to, moving_piece, move.to());
+                int cont_hist = continuation_history_->get(prev_piece, prev_to, moving_piece, move.to());
                 R -= cont_hist / 16384;
+            }
+            // Continuation history LMR adjustment (2-ply)
+            if (prev2_piece != NO_PIECE) {
+                int cont2_hist = continuation_history_2_->get(prev2_piece, prev2_to, moving_piece, move.to());
+                R -= cont2_hist / 16384;
             }
             R = std::max(0, std::min(R, depth - 2));
 
@@ -453,12 +494,20 @@ int Search::alpha_beta(int alpha, int beta, int depth, int ply, bool do_null) {
                         // History malus: penalize all previously searched quiets
                         for (int i = 0; i < quiet_count - 1; i++)
                             history_.update(pos_->side_to_move(), quiets_searched[i], -bonus);
-                        // Continuation history: update for cutoff quiet
+                        // Continuation history: update for cutoff quiet (1-ply)
                         if (prev_piece != NO_PIECE) {
-                            continuation_history_.update(prev_piece, prev_to, moving_piece, move.to(), bonus);
+                            continuation_history_->update(prev_piece, prev_to, moving_piece, move.to(), bonus);
                             for (int i = 0; i < quiet_count - 1; i++) {
                                 Piece qpc = pos_->piece_on(quiets_searched[i].from());
-                                continuation_history_.update(prev_piece, prev_to, qpc, quiets_searched[i].to(), -bonus);
+                                continuation_history_->update(prev_piece, prev_to, qpc, quiets_searched[i].to(), -bonus);
+                            }
+                        }
+                        // Continuation history: update for cutoff quiet (2-ply)
+                        if (prev2_piece != NO_PIECE) {
+                            continuation_history_2_->update(prev2_piece, prev2_to, moving_piece, move.to(), bonus);
+                            for (int i = 0; i < quiet_count - 1; i++) {
+                                Piece qpc = pos_->piece_on(quiets_searched[i].from());
+                                continuation_history_2_->update(prev2_piece, prev2_to, qpc, quiets_searched[i].to(), -bonus);
                             }
                         }
                     } else {
@@ -571,8 +620,8 @@ int Search::quiescence(int alpha, int beta, int ply) {
         return best_score;
     }
 
-    // Normal qsearch: captures only
-    MovePicker mp(*pos_, tt_move);
+    // Normal qsearch: captures only (with capture history for ordering)
+    MovePicker mp(*pos_, tt_move, &capture_history_);
     Move move;
 
     while ((move = mp.next_move()) != MOVE_NONE) {

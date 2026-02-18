@@ -72,10 +72,12 @@ public:
                Move countermove, const SearchHistory& history,
                const CaptureHistory* cap_history = nullptr,
                const ContinuationHistory* cont_history = nullptr,
-               Piece prev_piece = NO_PIECE, Square prev_to = SQ_A1);
+               Piece prev_piece = NO_PIECE, Square prev_to = SQ_A1,
+               const ContinuationHistory* cont_history_2 = nullptr,
+               Piece prev2_piece = NO_PIECE, Square prev2_to = SQ_A1);
 
-    // For quiescence search (captures only)
-    MovePicker(const Position& pos, Move ttMove);
+    // For quiescence search (captures only, with optional capture history)
+    MovePicker(const Position& pos, Move ttMove, const CaptureHistory* cap_history = nullptr);
 
     Move next_move();
 
@@ -91,8 +93,11 @@ private:
     const SearchHistory* history_;
     const CaptureHistory* capture_history_;
     const ContinuationHistory* cont_history_;
+    const ContinuationHistory* cont_history_2_;
     Piece prev_piece_;
     Square prev_to_;
+    Piece prev2_piece_;
+    Square prev2_to_;
     Stage stage_;
     bool qsearch_;
 
